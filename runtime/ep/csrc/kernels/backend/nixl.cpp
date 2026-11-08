@@ -139,8 +139,11 @@ NIXLEPContext::NIXLEPContext(const std::string& agent_name, const int& rank_id, 
     init_params["ucx_num_device_channels"] = std::to_string(num_channels);
     init_params["ucx_error_handling_mode"] = "none";
     init_params["num_workers"] = "1";
+    std::string engine_config =
+        "RC_GDA_NUM_PRE_ALLOC_EPS=" + std::to_string(std::max(1, num_rank_ids / num_scaleup_ranks_per_domain - 1));
     if (num_rank_ids > num_scaleup_ranks_per_domain)
-        init_params["engine_config"] = "RC_GDA_RX_QUEUE_LEN=32768";
+        engine_config += ",RC_GDA_RX_QUEUE_LEN=32768";
+    init_params["engine_config"] = engine_config;
     NIXL_CHECK(state->agent->createBackend("UCX", init_params, state->backend));
     state->extra_params.backends.push_back(state->backend);
 
