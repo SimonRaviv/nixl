@@ -71,6 +71,13 @@ struct NIXLAgentState {
 
 static const std::string kHelloPrefix = "nixl_ep_v2_hello:";
 
+// The kernels reach another NVLink domain only through its GPU at our scale-up index: only those peers and our own domain get
+// a NIXL endpoint (the others stay connected in name, with a null-agent hole in the views). Symmetric, so both sides agree
+static bool needs_endpoint(const NIXLEPContext& ctx, const int& rid) {
+    const int n = ctx.num_scaleup_ranks_per_domain;
+    return rid / n == ctx.rank_id / n or rid % n == ctx.rank_id % n;
+}
+
 NIXLEPContext::NIXLEPContext(const std::string& agent_name, const int& rank_id, const int& num_rank_ids,
                              const int& num_scaleup_ranks_per_domain, const int64_t& num_region_bytes, const int& num_channels):
     rank_id(rank_id), num_rank_ids(num_rank_ids), num_scaleup_ranks_per_domain(num_scaleup_ranks_per_domain),
@@ -191,7 +198,7 @@ void NIXLEPContext::finalize() {
     if (state != nullptr and state->agent != nullptr) {
         release_staged_views();
         release_active_views();
-        for (int i = 0; i < num_rank_ids; ++ i) if (connected[i]) {
+        for (int i = 0; i < num_rank_ids; ++ i) if (connected[i] and needs_endpoint(*this, i)) {
             nixl_xfer_dlist_t empty_descs(VRAM_SEG);
             if (state->agent->checkRemoteMD(remote_agent_names[i], empty_descs) == NIXL_SUCCESS)
                 state->agent->invalidateRemoteMD(remote_agent_names[i]);
@@ -235,8 +242,9 @@ void NIXLEPContext::connect_ranks(const std::vector<int>& rank_ids, const std::v
     if (rank_ids.empty())
         return;
 
-    // Load every peer's metadata first (the loads proceed in parallel inside the agent)
+    // Load every peer's metadata first (the loads proceed in parallel inside the agent); peers without an endpoint skip the wire-up
     std::unordered_set<int> seen;
+    std::vector<int> ep_ids;
     for (size_t i = 0; i < rank_ids.size(); ++ i) {
         const int rid = rank_ids[i];
         EP_HOST_ASSERT(0 <= rid and rid < num_rank_ids and rid != rank_id and "Invalid peer rank id");
@@ -246,6 +254,9 @@ void NIXLEPContext::connect_ranks(const std::vector<int>& rank_ids, const std::v
         // A pending disconnect of the id would invalidate the metadata reloaded here at the next commit
         EP_HOST_ASSERT(std::find(pending_disconnects.begin(), pending_disconnects.end(), rid) == pending_disconnects.end() and
                        "Commit the pending disconnect before reconnecting the same rank");
+        if (not needs_endpoint(*this, rid))
+            continue;
+        ep_ids.push_back(rid);
         std::string name;
         NIXL_CHECK(state->agent->loadRemoteMD(remote_mds[i], name));
         remote_agent_names[rid] = name;
@@ -260,19 +271,19 @@ void NIXLEPContext::connect_ranks(const std::vector<int>& rank_ids, const std::v
     // Wait until every peer is usable (the metadata carries the connection info, the wire-up is lazy)
     const auto start = std::chrono::steady_clock::now();
     const auto timeout_secs = get_env<int>("NIXL_EP_NIXL_CONNECT_TIMEOUT_SECS", 120);
-    std::vector<bool> ready(rank_ids.size(), false);
+    std::vector<bool> ready(ep_ids.size(), false);
     size_t num_ready = 0;
-    while (num_ready < rank_ids.size()) {
-        for (size_t i = 0; i < rank_ids.size(); ++ i) if (not ready[i]) {
+    while (num_ready < ep_ids.size()) {
+        for (size_t i = 0; i < ep_ids.size(); ++ i) if (not ready[i]) {
             nixl_xfer_dlist_t empty_descs(VRAM_SEG);
-            if (state->agent->checkRemoteMD(remote_agent_names[rank_ids[i]], empty_descs) == NIXL_SUCCESS)
+            if (state->agent->checkRemoteMD(remote_agent_names[ep_ids[i]], empty_descs) == NIXL_SUCCESS)
                 ready[i] = true, ++ num_ready;
         }
-        if (num_ready < rank_ids.size()) {
+        if (num_ready < ep_ids.size()) {
             const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start).count();
             if (elapsed >= timeout_secs) {
                 std::stringstream ss;
-                for (size_t i = 0; i < rank_ids.size(); ++ i) if (not ready[i]) ss << " " << rank_ids[i];
+                for (size_t i = 0; i < ep_ids.size(); ++ i) if (not ready[i]) ss << " " << ep_ids[i];
                 throw EPException("NIXL", __FILE__, __LINE__, "Timed out waiting for the NIXL metadata of rank ids" + ss.str());
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -282,23 +293,23 @@ void NIXLEPContext::connect_ranks(const std::vector<int>& rank_ids, const std::v
     // Wire-up handshake: UCX endpoints connect lazily and `prepMemView` needs them connected, so every new peer gets a
     // hello carrying the pair's connection epoch and we wait for its hello back (both sides call `connect_ranks` with
     // each other); a hello of an earlier epoch cannot satisfy this one, an asymmetric protocol shows as an epoch mismatch
-    for (size_t i = 0; i < rank_ids.size(); ++ i) {
-        const int rid = rank_ids[i];
+    for (size_t i = 0; i < ep_ids.size(); ++ i) {
+        const int rid = ep_ids[i];
         connect_epoch[rid] += 1;
         NIXL_CHECK(state->agent->genNotif(remote_agent_names[rid], kHelloPrefix + std::to_string(connect_epoch[rid]),
                                           &state->extra_params));
     }
-    std::vector<bool> greeted(rank_ids.size(), false);
+    std::vector<bool> greeted(ep_ids.size(), false);
     size_t num_greeted = 0;
-    while (num_greeted < rank_ids.size()) {
+    while (num_greeted < ep_ids.size()) {
         nixl_notifs_t notif_map;
         NIXL_CHECK(state->agent->getNotifs(notif_map, &state->extra_params));
         for (const auto& [from, msgs]: notif_map) {
             for (const auto& msg: msgs) if (msg.rfind(kHelloPrefix, 0) == 0)
                 state->pending_hellos[from].push_back(std::atoi(msg.c_str() + kHelloPrefix.size()));
         }
-        for (size_t i = 0; i < rank_ids.size(); ++ i) if (not greeted[i]) {
-            const int rid = rank_ids[i];
+        for (size_t i = 0; i < ep_ids.size(); ++ i) if (not greeted[i]) {
+            const int rid = ep_ids[i];
             auto it = state->pending_hellos.find(remote_agent_names[rid]);
             if (it == state->pending_hellos.end())
                 continue;
@@ -311,12 +322,12 @@ void NIXLEPContext::connect_ranks(const std::vector<int>& rank_ids, const std::v
                 greeted[i] = true, ++ num_greeted;
             }
         }
-        if (num_greeted < rank_ids.size()) {
+        if (num_greeted < ep_ids.size()) {
             const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start).count();
             if (elapsed >= timeout_secs) {
                 std::stringstream ss;
-                for (size_t i = 0; i < rank_ids.size(); ++ i) if (not greeted[i]) {
-                    const int rid = rank_ids[i];
+                for (size_t i = 0; i < ep_ids.size(); ++ i) if (not greeted[i]) {
+                    const int rid = ep_ids[i];
                     ss << " peer " << rid << " (epoch " << connect_epoch[rid] << ", received:";
                     if (const auto it = state->pending_hellos.find(remote_agent_names[rid]); it != state->pending_hellos.end())
                         for (const int e: it->second) ss << " " << e;
@@ -347,7 +358,8 @@ void NIXLEPContext::disconnect_ranks(const std::vector<int>& rank_ids) {
         EP_HOST_ASSERT(connected[rid] and "Peer is not connected");
         connected[rid] = 0;
         peers[rid] = NIXLPeerInfo{};
-        pending_invalidations.push_back(remote_agent_names[rid]);
+        if (needs_endpoint(*this, rid))
+            pending_invalidations.push_back(remote_agent_names[rid]);
         pending_disconnects.push_back(rid);
         state->pending_hellos.erase(remote_agent_names[rid]);
         remote_agent_names[rid] = "";
@@ -378,11 +390,15 @@ void NIXLEPContext::stage_views() {
 
     // One entry per rank id, a null-agent hole for an absent peer (an all-null view is not a valid request)
     nixl_remote_dlist_t remote_descs(VRAM_SEG);
-    for (int r = 0; r < num_rank_ids; ++ r)
-        remote_descs.addDesc(connected[r] ?
+    bool any_endpoint = false;
+    for (int r = 0; r < num_rank_ids; ++ r) {
+        const bool has_endpoint = connected[r] and needs_endpoint(*this, r);
+        any_endpoint |= has_endpoint;
+        remote_descs.addDesc(has_endpoint ?
             nixlRemoteDesc(static_cast<uintptr_t>(peers[r].region_base), static_cast<size_t>(num_region_bytes), static_cast<uint64_t>(peers[r].device_id), remote_agent_names[r]) :
             nixlRemoteDesc(0, static_cast<size_t>(num_region_bytes), 0, nixl_null_agent));
-    if (std::find(connected.begin(), connected.end(), 1) != connected.end())
+    }
+    if (any_endpoint)
         NIXL_CHECK(state->agent->prepMemView(remote_descs, state->staged_remote, &state->extra_params));
     state->has_staged = true;
 }
@@ -429,13 +445,18 @@ void NIXLEPContext::commit(cudaStream_t stream) {
     probe.remote_mvh = state->staged_remote;
     probe.p2p_ptrs = p2p_ptrs_probe_device;
     std::vector<void*> probed(num_rank_ids, nullptr);
-    CUDA_RUNTIME_CHECK(cudaMemcpyAsync(connected_device, connected.data(), num_rank_ids * sizeof(int), cudaMemcpyHostToDevice, stream));
+    std::vector<int> has_endpoint(num_rank_ids);
+    for (int rid = 0; rid < num_rank_ids; ++ rid)
+        has_endpoint[rid] = connected[rid] and needs_endpoint(*this, rid);
+    CUDA_RUNTIME_CHECK(cudaMemcpyAsync(connected_device, has_endpoint.data(), num_rank_ids * sizeof(int), cudaMemcpyHostToDevice, stream));
     CUDA_RUNTIME_CHECK(cache_peer_pointers(probe, connected_device, stream));
     CUDA_RUNTIME_CHECK(cudaMemcpyAsync(probed.data(), p2p_ptrs_probe_device, num_rank_ids * sizeof(void*), cudaMemcpyDeviceToHost, stream));
     CUDA_RUNTIME_CHECK(cudaStreamSynchronize(stream));
 
     // Require CUDA IPC pointers within each declared domain and RDMA lanes between domains.
     // Refuse unsupported mappings with the active views untouched (the staged views stay staged).
+    // Only rail peers with an endpoint are probed, so a clique that covers part of a domain may be refused on some ranks
+    // only (the others then hang in a barrier).
     for (int rid = 0; rid < num_rank_ids; ++ rid) {
         const bool same_domain = rid / num_scaleup_ranks_per_domain == rank_id / num_scaleup_ranks_per_domain;
         if (connected[rid] and same_domain == (probed[rid] == nullptr)) {
