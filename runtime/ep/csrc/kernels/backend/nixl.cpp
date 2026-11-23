@@ -146,6 +146,7 @@ NIXLEPContext::NIXLEPContext(const std::string& agent_name, const int& rank_id, 
     init_params["ucx_num_device_channels"] = std::to_string(num_channels);
     init_params["ucx_error_handling_mode"] = "none";
     init_params["num_workers"] = "1";
+    init_params["allow_local_connection"] = "false";
     std::string engine_config =
         "RC_GDA_NUM_PRE_ALLOC_EPS=" + std::to_string(std::max(1, num_rank_ids / num_scaleup_ranks_per_domain - 1));
     if (num_rank_ids > num_scaleup_ranks_per_domain)
